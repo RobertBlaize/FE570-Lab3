@@ -1,0 +1,360 @@
+---
+title: "FE570 PROJECT"
+subtitle: "JPM Liquidity Measures From Microstructure Data"
+author: "ROBERT RODRIGUEZ"
+date: "`r Sys.Date()`"
+output: pdf_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE) # Set global chunk options
+
+```
+
+# The microstructure dataset
+
+```{r}
+# Load necessary libraries
+library(xts)
+library(highfrequency)
+library(stats)
+library(data.table)
+library(magrittr) # for piping
+
+```
+
+```{r}
+# Set time zone and amount of displayed digits for seconds (12 places)
+Sys.setenv(TZ = "EST") # work in East Coast time zone
+options(digits.secs=12) # display milliseconds
+
+# Load taq data
+raw = fread("FE570_Project_Data.csv") # Read CSV file into data.table
+```
+
+```{r}
+# Prepare trade dataset
+trades = data.table(raw[Type == 'Trade',], key = 'Date-Time') %>% 
+  subset(, select = c('Date-Time','Ex/Cntrb.ID','Price','Volume','Bid Price',
+                      'Bid Size','Ask Price','Ask Size')) %>%  na.omit() # Filter only trade data
+names(trades) = c('DT','EX','PRICE','SIZE','BID','BIDSIZE','ASK','ASKSIZE') # Rename columns
+trades = trades[, DT := as.POSIXct(DT,
+                                   format = "%Y-%m-%dT%H:%M:%OS",
+                                   tz = "America/New_York")] # Set time zone to EST
+trades = trades[trades$BID > 0 & trades$ASK > 0,] # remove zero ask/bid prices if any
+
+
+
+# Prepare quote dataset
+quotes = data.table(raw[Type == 'Quote',], key = 'Date-Time') %>% 
+  subset(, select = c('Date-Time','Buyer ID','Bid Price','Bid Size','Ask Price',
+                      'Ask Size')) %>%  na.omit() # Filter only quote data
+names(quotes) = c('DT','EX','BID','BIDSIZE','ASK','ASKSIZE') # Rename columns
+quotes = quotes[, DT := as.POSIXct(DT,
+                                     format = "%Y-%m-%dT%H:%M:%OS",
+                                     tz = "America/New_York")] # Set time zone to EST
+quotes = quotes[quotes$BID > 0 & 
+                quotes$ASK > 0,
+                ]# remove zero ask/bid prices if any
+```
+
+My analysis uses the JPM TAQ dataset _FE570_Project_Data.csv_, which covers the quotes and trade data for 15-Oct-2025. The dataset contains n = `r nrow(trades)` trades. Their breakdown by exchanges and a display of the dataset are shown in tables 1 and 2.
+
+```{r}
+# Display trade counts by exchange and first six rows of the dataset
+knitr::kable(sort(table(trades$`EX`, dnn = c("Exchange")), decreasing = TRUE), 
+             caption = "Trade counts by exchange") # Trade counts by exchange
+knitr::kable(head(trades), 
+             caption = "First six rows of the Trades dataset") # Display first six rows of the dataset
+knitr::kable(head(quotes), 
+             caption = "First six rows of the Quotes dataset") # Display first six rows of the quotes dataset
+```
+
+
+# Liquidity analysis
+
+We perform the following studies on the sample dataset.
+
+1. Use getLiquidityMeasures to estimate the quotedSpread, efectiveSpread
+and realizedSpread.
+
+2. Calibrate the Roll model to trade data only, and use it to predict the
+bid-ask spread. Compare to the other spread measures.
+
+I will perform the analysis on the exchange with the highest trade frequency for JPM, which is ADF.
+
+```{r}
+tradesADF = trades[EX == 'ADF',]
+quotesADF = quotes[EX == 'ADF',]
+
+# Plot prices and mid-prices
+midprice = (tradesADF$BID + tradesADF$ASK) / 2
+plot(tradesADF$DT, tradesADF$PRICE, type = "l", main="Trade Prices for JPM on ADF Exchange", 
+     ylab="Price", xlab="Time", col = "blue")
+lines(tradesADF$DT, midprice, col="red") # add midprice line
+legend("topright", legend=c("Trade Price", "Midprice"),
+       col=c("blue", "red"), lty=1:1, cex=0.8)
+
+# Plot bids, asks, and price
+plot(tradesADF$DT, tradesADF$BID, type='l', col="red", 
+     main="Bid and Ask Prices for JPM on ADF Exchange", 
+     ylab="Price", xlab="Time")
+lines(tradesADF$DT, tradesADF$ASK, col="blue")
+legend("topright", legend=c("Bid Price", "Ask Price"),
+       col=c("red", "blue"), lty=1:1, cex=0.8)
+
+```
+
+# Quoted, Effective, and Realized Spread Analysis by Hour
+
+Quoted spread is the difference between the ask price and the bid price at the time of the trade:
+
+\begin{equation}
+QS_t = a_t - b_t
+\end{equation}
+
+The spreads look conglomerated below between 9:30am and 4:00pm because those are the market hours when most trades and quotes occur.
+
+```{r}
+liq_measures = getLiquidityMeasures(tradesADF)
+quoted_spread = liq_measures$quotedSpread
+realized_spread = liq_measures$realizedSpread
+effective_spread = liq_measures$effectiveSpread
+
+plot(tradesADF$DT, liq_measures$quotedSpread, type="l", main="Quoted Spread for JPM on ADF Exchange", 
+     ylab="Quoted Spread", xlab="Time", col = "blue")
+
+```
+
+The Effective Spread (ES) is a measure of the immediate profit realized by a market maker (liquidity provider) who has placed a limit order which is *taken* by a market order.
+
+\begin{equation}
+ES_t = d_t \left( p_t - m_t \right)
+\end{equation}
+
+First, we perform a direct computation of the effective spread from its definition.
+
+\begin{equation}
+ES_t = 2 \cdot d_t \cdot \left( p_t - \frac{1}{2}(a_t + b_t) \right)
+\end{equation}
+
+```{r}
+plot(liq_measures$DT, liq_measures$effectiveSpread, type="l", main="Effective Spread for JPM on ADF Exchange", 
+     ylab="Effective Spread", xlab="Time", col = "green")
+```
+
+The Realized Spread (RS) is a measure of the profit realized by a market maker (liquidity provider) who has placed a limit order which is *taken* by a market order, accounting for adverse selection. Its definition is:
+
+\begin{equation}
+RS_t = d_t \left( p_t - m_{t+\Delta} \right)
+\end{equation}
+
+```{r}
+plot(liq_measures$DT, liq_measures$realizedSpread, type="l", main="Realized Spread for JPM on ADF Exchange", 
+     ylab="Realized Spread", xlab="Time", col = "red")
+
+```
+
+Below is a table of average spread measures by hour for JPM on the ADF exchange.
+
+```{r}
+tradesADF_hr1 = tradesADF[DT >= tradesADF$DT[1] & DT < tradesADF$DT[1]+3600,]
+tradesADF_hr2 = tradesADF[DT >= tradesADF$DT[1]+3600 & DT < tradesADF$DT[1]+3600*2,]
+tradesADF_hr3 = tradesADF[DT >= tradesADF$DT[1]+3600*2 & DT < tradesADF$DT[1]+3600*3,]
+tradesADF_hr4 = tradesADF[DT >= tradesADF$DT[1]+3600*3 & DT < tradesADF$DT[1]+3600*4,]
+tradesADF_hr5 = tradesADF[DT >= tradesADF$DT[1]+3600*4 & DT < tradesADF$DT[1]+3600*5,]
+tradesADF_hr6 = tradesADF[DT >= tradesADF$DT[1]+3600*5 & DT < tradesADF$DT[1]+3600*6,]
+tradesADF_hr7 = tradesADF[DT >= tradesADF$DT[1]+3600*6 & DT < tradesADF$DT[1]+3600*7,]
+tradesADF_hr8 = tradesADF[DT >= tradesADF$DT[1]+3600*7 & DT < tradesADF$DT[1]+3600*8,]
+tradesADF_hr9 = tradesADF[DT >= tradesADF$DT[1]+3600*8 & DT < tradesADF$DT[1]+3600*9,]
+tradesADF_hr10 = tradesADF[DT >= tradesADF$DT[1]+3600*9 & DT < tradesADF$DT[1]+3600*10,]
+tradesADF_hr11 = tradesADF[DT >= tradesADF$DT[1]+3600*10 & DT < tradesADF$DT[1]+3600*11,]
+tradesADF_hr12 = tradesADF[DT >= tradesADF$DT[1]+3600*11 & DT < tradesADF$DT[1]+3600*12,]
+tradesADF_hr13 = tradesADF[DT >= tradesADF$DT[1]+3600*12 & DT < tradesADF$DT[1]+3600*13,]
+tradesADF_hr14 = tradesADF[DT >= tradesADF$DT[1]+3600*13 & DT < tradesADF$DT[1]+3600*14,]
+
+# Rolling spread averages
+rolling_avg_spread = function(spread_vector, window_size) {
+  n = length(spread_vector)
+  rolling_avg = rep(NA, n)
+  for (i in seq(window_size, n)) {
+    rolling_avg[i] = mean(spread_vector[(i - window_size + 1):i], na.rm = TRUE)
+  }
+  return(rolling_avg)
+}
+
+# Roll model
+roll_model_spread = function(trade_prices) {
+  delta_prices = diff(trade_prices)
+  cov = cov(delta_prices[-1], delta_prices[-length(delta_prices)], use = "complete.obs")
+  roll_spread = 2 * sqrt(-cov)
+  return(roll_spread)
+}
+
+# table of spread by hour
+spread_table = data.table(
+  Hour = 1:12,
+  Realized_Spread = c(
+    mean(getLiquidityMeasures(tradesADF_hr1)$realizedSpread, na.rm=TRUE),
+    mean(getLiquidityMeasures(tradesADF_hr2)$realizedSpread, na.rm=TRUE),
+    mean(getLiquidityMeasures(tradesADF_hr3)$realizedSpread, na.rm=TRUE),
+    mean(getLiquidityMeasures(tradesADF_hr4)$realizedSpread, na.rm=TRUE),
+    mean(getLiquidityMeasures(tradesADF_hr5)$realizedSpread, na.rm=TRUE),
+    mean(getLiquidityMeasures(tradesADF_hr6)$realizedSpread, na.rm=TRUE),
+    mean(getLiquidityMeasures(tradesADF_hr7)$realizedSpread, na.rm=TRUE),
+    mean(getLiquidityMeasures(tradesADF_hr8)$realizedSpread, na.rm=TRUE),
+    mean(getLiquidityMeasures(tradesADF_hr9)$realizedSpread, na.rm=TRUE),
+    mean(getLiquidityMeasures(tradesADF_hr10)$realizedSpread, na.rm=TRUE),
+    mean(getLiquidityMeasures(tradesADF_hr11)$realizedSpread, na.rm=TRUE),
+    mean(getLiquidityMeasures(tradesADF_hr12)$realizedSpread, na.rm=TRUE)
+  ),
+  Quoted_Spread = c(
+    mean(getLiquidityMeasures(tradesADF_hr1)$quotedSpread, na.rm=TRUE),
+    mean(getLiquidityMeasures(tradesADF_hr2)$quotedSpread, na.rm=TRUE),
+    mean(getLiquidityMeasures(tradesADF_hr3)$quotedSpread, na.rm=TRUE),
+    mean(getLiquidityMeasures(tradesADF_hr4)$quotedSpread, na.rm=TRUE),
+    mean(getLiquidityMeasures(tradesADF_hr5)$quotedSpread, na.rm=TRUE),
+    mean(getLiquidityMeasures(tradesADF_hr6)$quotedSpread, na.rm=TRUE),
+    mean(getLiquidityMeasures(tradesADF_hr7)$quotedSpread, na.rm=TRUE),
+    mean(getLiquidityMeasures(tradesADF_hr8)$quotedSpread, na.rm=TRUE),
+    mean(getLiquidityMeasures(tradesADF_hr9)$quotedSpread, na.rm=TRUE),
+    mean(getLiquidityMeasures(tradesADF_hr10)$quotedSpread, na.rm=TRUE),
+    mean(getLiquidityMeasures(tradesADF_hr11)$quotedSpread, na.rm=TRUE),
+    mean(getLiquidityMeasures(tradesADF_hr12)$quotedSpread, na.rm=TRUE)
+  ),
+  Effective_Spread = c(
+    mean(getLiquidityMeasures(tradesADF_hr1)$effectiveSpread, na.rm=TRUE),
+    mean(getLiquidityMeasures(tradesADF_hr2)$effectiveSpread, na.rm=TRUE),
+    mean(getLiquidityMeasures(tradesADF_hr3)$effectiveSpread, na.rm=TRUE),
+    mean(getLiquidityMeasures(tradesADF_hr4)$effectiveSpread, na.rm=TRUE),
+    mean(getLiquidityMeasures(tradesADF_hr5)$effectiveSpread, na.rm=TRUE),
+    mean(getLiquidityMeasures(tradesADF_hr6)$effectiveSpread, na.rm=TRUE),
+    mean(getLiquidityMeasures(tradesADF_hr7)$effectiveSpread, na.rm=TRUE),
+    mean(getLiquidityMeasures(tradesADF_hr8)$effectiveSpread, na.rm=TRUE),
+    mean(getLiquidityMeasures(tradesADF_hr9)$effectiveSpread, na.rm=TRUE),
+    mean(getLiquidityMeasures(tradesADF_hr10)$effectiveSpread, na.rm=TRUE),
+    mean(getLiquidityMeasures(tradesADF_hr11)$effectiveSpread, na.rm=TRUE),
+    mean(getLiquidityMeasures(tradesADF_hr12)$effectiveSpread, na.rm=TRUE)
+  ),
+  Effective_Spread_Using_Roll = c(
+    roll_model_spread(tradesADF_hr1$PRICE),
+    roll_model_spread(tradesADF_hr2$PRICE),
+    roll_model_spread(tradesADF_hr3$PRICE),
+    roll_model_spread(tradesADF_hr4$PRICE),
+    roll_model_spread(tradesADF_hr5$PRICE),
+    roll_model_spread(tradesADF_hr6$PRICE),
+    roll_model_spread(tradesADF_hr7$PRICE),
+    roll_model_spread(tradesADF_hr8$PRICE),
+    roll_model_spread(tradesADF_hr9$PRICE),
+    roll_model_spread(tradesADF_hr10$PRICE),
+    roll_model_spread(tradesADF_hr11$PRICE),
+    roll_model_spread(tradesADF_hr12$PRICE)
+  )
+)
+knitr::kable(spread_table, 
+             caption = "Average Spread Measures by Hour for JPM on ADF Exchange")
+
+```
+
+
+The reason for the NaNs in the realized spread after the 8th hour is that there are no trades after that time to compute the realized spread because of the market close. Realized spreads are after-trade measures that require future trade prices to compute. Quoted and effective spreads are based on bid-ask quotes and trade prices at the time of the trade, so they can be computed even if there are no future trades. There are no trades after the 8th hour because the market closes at that time. There may be quotes after hours, but they are not relevant for computing realized spreads since there are no trades to realize those spreads. 
+
+The Roll (1984) estimator provides an implicit measure of the effective bid–ask spread based solely on transaction prices. While it targets the same economic object as the direct effective spread, it relies on restrictive assumptions and is therefore used as a robustness check rather than a substitute when quote data are available.
+
+```{r}
+plot(spread_table$Hour, spread_table$Quoted_Spread, type="l", col="blue", 
+     ylim=c(0, max(spread_table$Quoted_Spread, spread_table$Effective_Spread, spread_table$Realized_Spread, na.rm=TRUE)),
+     xlab="Hour", ylab="Spread", main="Average Spread Measures by Hour for JPM on ADF Exchange")
+lines(spread_table$Hour, spread_table$Effective_Spread, col="green")
+lines(spread_table$Hour, spread_table$Realized_Spread, col="red")
+legend("topright", legend=c("Quoted Spread", "Effective Spread", "Realized Spread"),
+       col=c("blue", "green", "red"), lty=1:1, cex=0.8)
+
+```
+
+## Intraday Volatility Estimation
+
+Intraday volatility exhibits a pronounced decline from the market open to the middle of the trading day. Volatility is highest during the first fews hours, reflecting rapid price adjustment to overnight information. Thereafter, volatility remains low and stable, consistent with efficient price discovery and high liquidity. A modest increase toward the end of the sample reflects reduced trading activity and the transition toward after-hours trading. The microstructure noise has been subtracted by using the sum of the 5-minute squared returns within each hour to compute realized volatility.
+
+```{r}
+prices = xts(tradesADF$PRICE, order.by = tradesADF$DT, tzone = Sys.getenv("TZ")) # xts price series
+names(prices) = "PRICE"
+
+prices_5m <- period.apply(
+  prices,
+  endpoints(prices, "minutes", 5),
+  last
+)
+returns_5m <- diff(log(prices_5m))
+
+hourly_RV <- period.apply(returns_5m^2, endpoints(returns_5m, "hours", 1), sum, na.rm = TRUE)
+hourly_RV <- sqrt(hourly_RV)
+names(hourly_RV) = "Realized_Hourly_Volatility"
+```
+
+
+```{r}
+volatility_table = data.table(
+  Hour = 1:12,
+  hourly_RV
+  )
+knitr::kable(volatility_table, 
+             caption = "Intraday Volatility by Hour for JPM on ADF Exchange")
+
+# Plot intraday volatility
+plot(volatility_table$Hour, volatility_table$Realized_Hourly_Volatility, type="l", col="purple", 
+     xlab="Hour", ylab="Realized Hourly Volatility", main="Intraday Volatility by Hour for JPM on ADF Exchange")
+```
+
+
+## Probability of Informed Trading (PIN) Estimation
+
+The estimated PIN is approximately 0.36, suggesting a relatively high proportion of informed trading. This indicates elevated information asymmetry in trading activity for JPM on the ADF exchange during the sample period. However, the estimation is based on a short time span, which limits the precision of the parameter estimates. In particular, the near-symmetric estimates of $\alpha$ and $\delta$ reflect weak identification rather than true economic symmetry. As such, the PIN estimate should be interpreted as indicative rather than definitive.
+
+```{r}
+# Calculate PIN manually
+# First, we need to determine trade directions using the Lee-Ready algorithm
+mid_prices <- (tradesADF$BID + tradesADF$ASK) / 2
+trade_directions <- ifelse(tradesADF$PRICE > mid_prices, 1, -1)
+# Create a data.table for PIN estimation
+pin_data <- data.table(DT = tradesADF$DT, DIRECTION = trade_directions)
+pin_data[, DATE := as.Date(DT)]
+# Aggregate buy and sell counts per day
+daily_counts <- pin_data[, .(
+  buys = sum(DIRECTION == 1),
+  sells = sum(DIRECTION == -1)
+), by = DATE]
+# Define the PIN likelihood function
+pin_likelihood <- function(params, buys, sells) {
+  alpha <- params[1]
+  delta <- params[2]
+  mu <- params[3]
+  lambda <- params[4]
+  pin <- (alpha * mu) / (alpha * mu + (1 - alpha) * delta + lambda)
+  ll <- sum(buys * log(pin) + sells * log(1 - pin))
+  return(-ll) # Return negative log-likelihood for minimization
+}
+# Estimate PIN parameters using maximum likelihood
+initial_params <- c(0.5, 0.5, 1, 1)
+estimation <- optim(initial_params, pin_likelihood, 
+                    buys = daily_counts$buys, 
+                    sells = daily_counts$sells, 
+                    method = "L-BFGS-B",
+                    lower = c(0, 0, 0, 0),
+                    upper = c(1, 1, Inf, Inf))
+estimated_params <- estimation$par
+estimated_PIN <- (estimated_params[1] * estimated_params[3]) / 
+                 (estimated_params[1] * estimated_params[3] + 
+                  (1 - estimated_params[1]) * estimated_params[2] + estimated_params[4])
+
+# table of estimated parameters
+params <- c("Alpha", "Delta", "Mu", "Lambda", "PIN")
+values <- c(estimated_params, estimated_PIN)
+table <- data.table(Parameter = params, Estimate = round(values, 4))
+knitr::kable(table, caption = "Estimated PIN Model Parameters")
+```
+
+## APPENDIX
+
+```{r appendix-code, echo=TRUE, ref.label = knitr::all_labels(), eval=FALSE}
+```
